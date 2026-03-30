@@ -1,0 +1,7 @@
+.venv/
+test_api.sh
+watchlist.db
+.env
+*/*/__pycache__/
+*/*/__init__.py
+__pycache__
