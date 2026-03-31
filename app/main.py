@@ -16,6 +16,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import results, watchlist, group_trip
+from app.api.routes.flights import router as flights_router
 from app.core.config import settings
 from app.db.models import create_tables
 from app.scheduler.jobs import start_scheduler, stop_scheduler
@@ -60,6 +61,7 @@ app.add_middleware(
 app.include_router(watchlist.router)
 app.include_router(results.router)
 app.include_router(group_trip.router)
+app.include_router(flights_router)
 
 
 @app.get("/health")
