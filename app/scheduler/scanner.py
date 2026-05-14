@@ -1,6 +1,13 @@
 """
 scanner.py – core cron job logic.
 Called by APScheduler on schedule AND by POST /api/scan for immediate testing.
+
+ZeroLook pillar 03 · LIVE SAMPLING:
+  After every real fli price fetch, we:
+    1. Log a calibration comparison (prediction vs actual)
+    2. Retrain the fare model on the newly-accumulated data
+
+This keeps the model self-correcting as fares move.
 """
 
 import json
@@ -59,6 +66,25 @@ def scan_single_entry(db: Session, entry: Watchlist) -> dict:
     db.add(snapshot)
     db.commit()
 
+    # ── ZeroLook pillar 03: calibrate prediction vs actual ────────────────────
+    # Run silently — errors here must never interrupt the main scan flow
+    try:
+        from app.services.fare_model import calibrate
+        calibrate(
+            origin=entry.origin,
+            destination=entry.destination,
+            departure_date=result.date,
+            actual_price=result.price,
+            cabin_class=entry.cabin_class,
+            max_stops=entry.max_stops,
+            passengers=entry.passengers,
+            currency=getattr(entry, "currency", "INR"),
+            db_session=db,
+        )
+    except Exception as exc:
+        logger.debug("Calibration skipped for watchlist #%d: %s", entry.id, exc)
+    # ─────────────────────────────────────────────────────────────────────────
+
     alert_sent = maybe_send_alert(db, entry, result.price, result.date)
 
     status = (
@@ -114,6 +140,24 @@ def scan_all_active(db: Session | None = None) -> list[dict]:
                 })
 
         logger.info("Full scan complete: %d entries processed", len(results))
+
+        # ── ZeroLook pillar 03: retrain after every full scan ─────────────────
+        # New real prices just landed → update the model immediately.
+        # Done after all scans complete so we train on the freshest batch.
+        if results:
+            try:
+                from app.services.fare_model import train_model
+                meta = train_model(db)
+                logger.info(
+                    "Model retrained after scan: %d samples, type=%s, MAE=%s",
+                    meta.get("n_samples", 0),
+                    meta.get("model_type", "?"),
+                    meta.get("mae", "n/a"),
+                )
+            except Exception as exc:
+                logger.warning("Post-scan model retraining failed (non-fatal): %s", exc)
+        # ─────────────────────────────────────────────────────────────────────
+
         return results
 
     finally:

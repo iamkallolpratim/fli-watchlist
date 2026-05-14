@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import results, watchlist, group_trip
 from app.api.routes.flights import router as flights_router
+from app.api.routes.predictions import router as predictions_router
 from app.core.config import settings
 from app.db.models import create_tables
 from app.scheduler.jobs import start_scheduler, stop_scheduler
@@ -36,6 +37,26 @@ async def lifespan(app: FastAPI):
     logger.info("Database tables ready")
     start_scheduler()
 
+    # ── Try to load the persisted model at startup ────────────────────────────
+    try:
+        from app.services.fare_model import _load_model_and_scaler, _meta
+        model, _ = _load_model_and_scaler()
+        meta = _meta()
+        if model is not None:
+            logger.info(
+                "Fare model loaded: type=%s samples=%d MAE=%s",
+                meta.get("model_type", "?"),
+                meta.get("n_samples", 0),
+                meta.get("mae", "n/a"),
+            )
+        else:
+            logger.info(
+                "No trained fare model found yet — will train after first scan. "
+                "Using heuristic predictions until then."
+            )
+    except Exception as exc:
+        logger.warning("Could not check fare model at startup: %s", exc)
+
     yield
 
     # ── shutdown ──
@@ -45,8 +66,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Flight Watchlist & Group Trip API",
-    description="Monitor routes, get price alerts, and plan group trips.",
-    version="1.0.0",
+    description="Monitor routes, get price alerts, plan group trips, and predict fares.",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -62,6 +83,7 @@ app.include_router(watchlist.router)
 app.include_router(results.router)
 app.include_router(group_trip.router)
 app.include_router(flights_router)
+app.include_router(predictions_router)
 
 
 @app.get("/health")
