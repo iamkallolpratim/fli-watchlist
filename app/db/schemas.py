@@ -24,6 +24,15 @@ class WatchlistCreate(BaseModel):
     currency: str = Field(default="INR", description="ISO 4217 currency code, e.g. INR, USD, EUR")
     max_price: float = Field(..., gt=0, description="Alert when cheapest price drops below this")
     notify_email: str = Field(..., description="Email address for price-drop alerts")
+    departure_window: str | None = Field(
+        default=None,
+        description="Departure time filter in 'HH-HH' format, e.g. '6-20' (6am–8pm)",
+    )
+    max_layover: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum layover in minutes for connecting flights",
+    )
 
     @field_validator("origin", "destination", mode="before")
     @classmethod
@@ -52,6 +61,8 @@ class WatchlistUpdate(BaseModel):
     currency: str | None = None
     notify_email: str | None = None
     is_active: bool | None = None
+    departure_window: str | None = None
+    max_layover: int | None = Field(default=None, ge=1)
 
 
 class WatchlistRead(BaseModel):
@@ -135,6 +146,15 @@ class GroupTripCreate(BaseModel):
     currency: str = Field(default="INR")
     trip_duration_days: int = Field(default=0, ge=0,
                                     description="0 = one-way, >0 = round-trip of this many days")
+    departure_window: str | None = Field(
+        default=None,
+        description="Departure time filter 'HH-HH' applied to all member searches, e.g. '6-20'",
+    )
+    max_layover: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum layover in minutes for all member legs",
+    )
 
     def model_post_init(self, __context):
         self.destinations = [d.upper() for d in self.destinations]

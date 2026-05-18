@@ -5,6 +5,19 @@ Schema:
   watchlist      – routes the user wants monitored
   price_history  – every price snapshot the cron writes
   alerts_sent    – deduplication log so we don't re-alert the same deal
+  group_trip     – group trip optimizer sessions
+  trip_member    – members (travellers) within a group trip
+  trip_result    – ranked flight options from the optimizer
+  poll_vote      – member votes on trip options
+
+Migration note: if you have an existing watchlist.db, the new columns
+(departure_window, max_layover) on watchlist and group_trip won't be added
+by create_tables() automatically. Either delete the DB and let it recreate,
+or run:
+  ALTER TABLE watchlist ADD COLUMN departure_window TEXT;
+  ALTER TABLE watchlist ADD COLUMN max_layover INTEGER;
+  ALTER TABLE group_trip ADD COLUMN departure_window TEXT;
+  ALTER TABLE group_trip ADD COLUMN max_layover INTEGER;
 """
 
 from datetime import datetime
@@ -25,7 +38,6 @@ from app.core.config import settings
 
 engine = create_engine(
     settings.database_url,
-    # SQLite needs this flag; harmless for Postgres
     connect_args={"check_same_thread": False} if "sqlite" in settings.database_url else {},
 )
 
@@ -45,19 +57,25 @@ class Watchlist(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
 
     # Route
-    origin: Mapped[str] = mapped_column(String(3), nullable=False)        # IATA e.g. "JFK"
-    destination: Mapped[str] = mapped_column(String(3), nullable=False)   # IATA e.g. "LHR"
+    origin: Mapped[str] = mapped_column(String(3), nullable=False)
+    destination: Mapped[str] = mapped_column(String(3), nullable=False)
 
     # Search window (flexible-date sweep)
-    date_range_start: Mapped[str] = mapped_column(String(10), nullable=False)  # YYYY-MM-DD
-    date_range_end: Mapped[str] = mapped_column(String(10), nullable=False)    # YYYY-MM-DD
+    date_range_start: Mapped[str] = mapped_column(String(10), nullable=False)
+    date_range_end: Mapped[str] = mapped_column(String(10), nullable=False)
 
     # Filters
     cabin_class: Mapped[str] = mapped_column(String(20), default="ECONOMY")
     max_stops: Mapped[str] = mapped_column(String(20), default="ANY")
     passengers: Mapped[int] = mapped_column(Integer, default=1)
-    trip_type: Mapped[str] = mapped_column(String(20), default="ONE_WAY")   # ONE_WAY | ROUND_TRIP
-    currency: Mapped[str] = mapped_column(String(3), default="INR")          # ISO 4217
+    trip_type: Mapped[str] = mapped_column(String(20), default="ONE_WAY")
+    currency: Mapped[str] = mapped_column(String(3), default="INR")
+
+    # Time / layover filters (optional)
+    departure_window: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    # e.g. "6-20" → 6am–8pm departure filter passed to fli TimeRestrictions
+    max_layover: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # maximum layover in minutes, passed to fli LayoverRestrictions
 
     # Alert threshold
     max_price: Mapped[float] = mapped_column(Float, nullable=False)
@@ -87,11 +105,7 @@ class PriceHistory(Base):
 
     checked_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     cheapest_price: Mapped[float] = mapped_column(Float, nullable=False)
-
-    # Best departure date found in the sweep
     best_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
-
-    # Full JSON blob of the fli DatePrice list (stored as text)
     raw_results: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     watchlist_entry: Mapped["Watchlist"] = relationship("Watchlist", back_populates="price_history")
@@ -108,7 +122,6 @@ class AlertSent(Base):
     best_date: Mapped[str | None] = mapped_column(String(10), nullable=True)
 
     watchlist_entry: Mapped["Watchlist"] = relationship("Watchlist", back_populates="alerts_sent")
-
 
 
 # ── Group Trip Optimizer models ───────────────────────────────────────────────
@@ -131,6 +144,11 @@ class GroupTrip(Base):
     currency: Mapped[str] = mapped_column(String(3), default="INR")
     trip_duration_days: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(20), default="pending")
+
+    # Time / layover filters (optional) — same semantics as Watchlist
+    departure_window: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    max_layover: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -177,6 +195,7 @@ class PollVote(Base):
     voted_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     trip: Mapped["GroupTrip"] = relationship("GroupTrip", back_populates="votes")
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 

@@ -21,11 +21,13 @@ from urllib.parse import urlencode
 
 from fli.core import (
     build_date_search_segments,
+    build_time_restrictions,
     parse_cabin_class,
     parse_max_stops,
     resolve_airport,
 )
 from fli.models import DateSearchFilters, PassengerInfo, TripType
+from fli.models.google_flights.base import LayoverRestrictions
 from fli.search import SearchDates
 
 logger = logging.getLogger(__name__)
@@ -75,7 +77,6 @@ def _booking_url(origin: str, destination: str, date: str,
     cabin_code = CABIN_TO_CODE.get(cabin_class.upper(), "1")
     gl = CURRENCY_TO_GL.get(currency.upper(), "us")
     is_round = trip_type.upper() == "ROUND_TRIP"
-    trip_word = "round trip" if is_round else "one way"
     query = f"Flights from {origin} to {destination} on {date}"
     params = {
         "q": query,
@@ -105,10 +106,16 @@ def _search_one_leg(
     currency: str,
     is_round_trip: bool,
     trip_duration_days: int,
+    departure_window: str | None = None,
+    max_layover: int | None = None,
 ) -> list[LegPrice]:
     """
     Run fli.SearchDates for one (origin, destination) pair.
     Returns a list of LegPrice for every date that has a parseable price.
+
+    Args:
+        departure_window: Departure time filter 'HH-HH', e.g. '6-20'.
+        max_layover:      Maximum layover in minutes (fli LayoverRestrictions).
     """
     try:
         origin_airport = resolve_airport(home_airport)
@@ -116,12 +123,29 @@ def _search_one_leg(
         cabin = parse_cabin_class(cabin_class)
         stops = parse_max_stops(max_stops)
 
+        # ── Time restrictions ─────────────────────────────────────────────────
+        time_restrictions = None
+        if departure_window:
+            try:
+                time_restrictions = build_time_restrictions(departure_window=departure_window)
+            except Exception as exc:
+                logger.warning(
+                    "Invalid departure_window '%s' for %s->%s, ignoring: %s",
+                    departure_window, home_airport, destination, exc,
+                )
+
+        # ── Layover restrictions ──────────────────────────────────────────────
+        layover_restrictions = None
+        if max_layover is not None:
+            layover_restrictions = LayoverRestrictions(max_duration=max_layover)
+
         segments, trip_type = build_date_search_segments(
             origin=origin_airport,
             destination=dest_airport,
             start_date=date_range_start,
             is_round_trip=is_round_trip,
             trip_duration=trip_duration_days if is_round_trip else None,
+            time_restrictions=time_restrictions,
         )
 
         filters = DateSearchFilters(
@@ -133,6 +157,7 @@ def _search_one_leg(
             seat_type=cabin,
             stops=stops,
             duration=trip_duration_days if is_round_trip else None,
+            layover_restrictions=layover_restrictions,
         )
 
         results = SearchDates().search(filters)
@@ -177,18 +202,26 @@ def run_optimizer(
     currency: str = "INR",
     trip_duration_days: int = 0,   # 0 = one-way
     top_n: int = 20,               # max results to return
+    departure_window: str | None = None,
+    max_layover: int | None = None,
 ) -> list[TripOption]:
     """
     Run N×M fli.SearchDates calls in parallel and return the top_n cheapest
     group trip options ranked by total group cost.
+
+    Args:
+        departure_window: Departure time filter 'HH-HH' applied to all member legs, e.g. '6-20'.
+        max_layover:      Maximum layover in minutes applied to all member legs.
     """
     is_round_trip = trip_duration_days > 0
     trip_type_str = "ROUND_TRIP" if is_round_trip else "ONE_WAY"
 
     total_calls = len(members) * len(destinations)
     logger.info(
-        "Starting optimizer: %d members × %d destinations = %d fli calls",
+        "Starting optimizer: %d members × %d destinations = %d fli calls%s%s",
         len(members), len(destinations), total_calls,
+        f" | departure_window={departure_window}" if departure_window else "",
+        f" | max_layover={max_layover}min" if max_layover else "",
     )
 
     # ── Step 1: fan out all searches in parallel ──────────────────────────────
@@ -209,6 +242,8 @@ def run_optimizer(
                 currency,
                 is_round_trip,
                 trip_duration_days,
+                departure_window,
+                max_layover,
             ): (member["name"], dest)
             for member in members
             for dest in destinations
@@ -242,7 +277,6 @@ def run_optimizer(
 
     for dest, date_map in price_map.items():
         for date, member_map in date_map.items():
-            # Only include dates where every member has a flight
             if not member_names.issubset(member_map.keys()):
                 missing = member_names - member_map.keys()
                 logger.debug("Skip %s on %s – missing: %s", dest, date, missing)

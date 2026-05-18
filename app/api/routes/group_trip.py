@@ -52,7 +52,6 @@ def _build_result_read(result: TripResult, votes: list[PollVote]) -> TripResultR
 def _build_trip_read(trip: GroupTrip, base_url: str) -> GroupTripRead:
     votes = trip.votes
     results_read = [_build_result_read(r, votes) for r in trip.results]
-    # Sort results by total_cost ascending
     results_read.sort(key=lambda r: r.total_cost)
 
     return GroupTripRead(
@@ -90,13 +89,9 @@ def _run_and_persist(trip_id: int):
             {"name": m.name, "home_airport": m.home_airport, "passengers": m.passengers}
             for m in trip.members
         ]
-        destinations = list({r.destination for r in trip.results}) if trip.results else []
 
-        # Re-read destinations from the trip (stored in results placeholder or members)
-        # We stored them temporarily; read from the pending results we wrote at create time
         pending_dests = [r.destination for r in trip.results if r.total_cost == -1]
         if not pending_dests:
-            # fallback: already done
             return
 
         # Clear placeholder rows
@@ -104,7 +99,10 @@ def _run_and_persist(trip_id: int):
             db.delete(r)
         db.commit()
 
-        is_round = trip.trip_duration_days > 0
+        # Read stored filter fields from the trip row
+        departure_window = getattr(trip, "departure_window", None)
+        max_layover = getattr(trip, "max_layover", None)
+
         options = run_optimizer(
             members=members_input,
             destinations=pending_dests,
@@ -114,6 +112,8 @@ def _run_and_persist(trip_id: int):
             max_stops=trip.max_stops,
             currency=trip.currency,
             trip_duration_days=trip.trip_duration_days,
+            departure_window=departure_window,
+            max_layover=max_layover,
         )
 
         for opt in options:
@@ -155,6 +155,10 @@ def create_group_trip(
     Create a group trip and immediately kick off the optimizer in the background.
     Returns the trip ID and share URL straight away — poll GET /api/group-trip/{id}
     until status == 'done'.
+
+    Optional filter fields:
+      departure_window – 'HH-HH' departure time filter applied to all member searches, e.g. '6-20'
+      max_layover      – maximum layover in minutes for all member legs
     """
     trip = GroupTrip(
         date_range_start=payload.date_range_start,
@@ -164,9 +168,11 @@ def create_group_trip(
         currency=payload.currency,
         trip_duration_days=payload.trip_duration_days,
         status="pending",
+        departure_window=payload.departure_window,
+        max_layover=payload.max_layover,
     )
     db.add(trip)
-    db.flush()  # get trip.id before committing
+    db.flush()
 
     for m in payload.members:
         db.add(TripMember(
@@ -182,7 +188,7 @@ def create_group_trip(
             trip_id=trip.id,
             destination=dest,
             departure_date="",
-            total_cost=-1,        # sentinel: placeholder
+            total_cost=-1,
             per_person_avg=-1,
             member_breakdown="[]",
             booking_urls="{}",
@@ -193,12 +199,23 @@ def create_group_trip(
 
     background_tasks.add_task(_run_and_persist, trip.id)
 
+    filters_summary = []
+    if payload.departure_window:
+        filters_summary.append(f"departure_window={payload.departure_window}")
+    if payload.max_layover:
+        filters_summary.append(f"max_layover={payload.max_layover}min")
+    filters_note = f" ({', '.join(filters_summary)})" if filters_summary else ""
+
     return {
         "trip_id": trip.id,
         "share_token": trip.share_token,
         "share_url": f"{settings.base_url}/api/group-trip/share/{trip.share_token}",
         "status": "pending",
-        "message": f"Optimizer running {len(payload.members)} members × {len(payload.destinations)} destinations. Poll GET /api/group-trip/{trip.id} for results.",
+        "message": (
+            f"Optimizer running {len(payload.members)} members × "
+            f"{len(payload.destinations)} destinations{filters_note}. "
+            f"Poll GET /api/group-trip/{trip.id} for results."
+        ),
     }
 
 
@@ -207,8 +224,6 @@ def get_group_trip(trip_id: int, db: Session = Depends(get_db)):
     trip = db.get(GroupTrip, trip_id)
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found")
-
-    # Filter out placeholder rows from the response
     trip.results = [r for r in trip.results if r.total_cost != -1]
     return _build_trip_read(trip, settings.base_url)
 
@@ -234,7 +249,6 @@ def cast_vote(trip_id: int, payload: PollVoteCreate, db: Session = Depends(get_d
     if not result or result.trip_id != trip_id:
         raise HTTPException(status_code=404, detail="Result not found for this trip")
 
-    # One vote per member — remove any previous vote
     existing = (
         db.query(PollVote)
         .filter(PollVote.trip_id == trip_id, PollVote.member_name == payload.member_name)
@@ -255,7 +269,6 @@ def get_poll(trip_id: int, db: Session = Depends(get_db)):
     if not trip:
         raise HTTPException(status_code=404, detail="Trip not found")
 
-    # Build tally
     tally: dict[int, list[str]] = {}
     for vote in trip.votes:
         tally.setdefault(vote.result_id, []).append(vote.member_name)

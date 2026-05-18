@@ -10,11 +10,13 @@ from urllib.parse import quote, urlencode
 from fli.core import (
     build_date_search_segments,
     build_flight_segments,
+    build_time_restrictions,
     parse_cabin_class,
     parse_max_stops,
     resolve_airport,
 )
 from fli.models import DateSearchFilters, FlightSearchFilters, PassengerInfo, TripType
+from fli.models.google_flights.base import LayoverRestrictions
 from fli.search import SearchDates, SearchFlights
 
 logger = logging.getLogger(__name__)
@@ -22,15 +24,12 @@ logger = logging.getLogger(__name__)
 
 # ── Currency helpers ──────────────────────────────────────────────────────────
 
-# Google Flights gl (geolocation) codes that pair with each currency
-# so the page renders prices in the right currency by default
 CURRENCY_TO_GL = {
     "INR": "in", "USD": "us", "EUR": "de", "GBP": "gb",
     "AED": "ae", "SGD": "sg", "AUD": "au", "CAD": "ca",
     "JPY": "jp", "THB": "th", "MYR": "my", "HKD": "hk",
 }
 
-# Cabin code for the Google Flights URL
 CABIN_TO_CODE = {
     "ECONOMY": "1", "PREMIUM_ECONOMY": "2", "BUSINESS": "3", "FIRST": "4",
 }
@@ -56,7 +55,6 @@ def build_google_flights_url(
     cabin_code = CABIN_TO_CODE.get(cabin_class.upper(), "1")
     gl = CURRENCY_TO_GL.get(currency.upper(), "us")
     is_round = trip_type.upper() in ("ROUND_TRIP", "ROUNDTRIP", "ROUND")
-    trip_word = "round trip" if is_round else "one way"
 
     query = f"Flights from {origin} to {destination} on {departure_date}"
 
@@ -68,7 +66,7 @@ def build_google_flights_url(
         "trip": "r" if is_round else "o",
         "cabin": cabin_code,
         "adults": passengers,
-        "sort": "2",   # 2 = cheapest in Google Flights
+        "sort": "2",
     }
 
     return f"https://www.google.com/travel/flights?{urlencode(params)}"
@@ -123,11 +121,17 @@ def search_cheapest_dates(
     passengers: int = 1,
     currency: str = "INR",
     trip_type: str = "ONE_WAY",
+    departure_window: str | None = None,
+    max_layover: int | None = None,
 ) -> DatePriceResult | None:
     """
     1. SearchDates sweep → cheapest date + price
     2. SearchFlights on that date → flight details
     3. Build pre-filled Google Flights booking URL
+
+    Args:
+        departure_window: Departure time filter in 'HH-HH' format, e.g. '6-20'.
+        max_layover: Maximum layover in minutes (applied via fli LayoverRestrictions).
     """
     try:
         origin_airport = resolve_airport(origin)
@@ -137,11 +141,26 @@ def search_cheapest_dates(
         is_round = trip_type.upper() in ("ROUND_TRIP", "ROUNDTRIP", "ROUND")
         fli_trip_type = TripType.ROUND_TRIP if is_round else TripType.ONE_WAY
 
+        # ── Time restrictions ─────────────────────────────────────────────────
+        time_restrictions = None
+        if departure_window:
+            try:
+                time_restrictions = build_time_restrictions(departure_window=departure_window)
+                logger.info("Date search time restriction: departure_window=%s", departure_window)
+            except Exception as exc:
+                logger.warning("Invalid departure_window '%s', ignoring: %s", departure_window, exc)
+
+        # ── Layover restrictions ──────────────────────────────────────────────
+        layover_restrictions = None
+        if max_layover is not None:
+            layover_restrictions = LayoverRestrictions(max_duration=max_layover)
+
         segments, resolved_trip_type = build_date_search_segments(
             origin=origin_airport,
             destination=dest_airport,
             start_date=date_range_start,
             is_round_trip=is_round,
+            time_restrictions=time_restrictions,
         )
 
         filters = DateSearchFilters(
@@ -152,6 +171,7 @@ def search_cheapest_dates(
             trip_type=resolved_trip_type,
             seat_type=cabin,
             stops=stops,
+            layover_restrictions=layover_restrictions,
         )
 
         date_results = SearchDates().search(filters)
@@ -168,14 +188,12 @@ def search_cheapest_dates(
 
         sorted_dates = sorted(valid_dates, key=lambda r: r.price)
 
-        # ── DEBUG: log the full date/price list from fli ─────────────────────
         logger.info(
             "fli SearchDates returned %d date(s) for %s->%s (after price filter):",
             len(sorted_dates), origin, destination,
         )
-        for dp in sorted_dates[:10]:  # log top 10 cheapest
+        for dp in sorted_dates[:10]:
             logger.info("  %s  →  %.0f %s", dp.date[0].strftime("%Y-%m-%d"), dp.price, currency)
-        # ─────────────────────────────────────────────────────────────────────
 
         best = sorted_dates[0]
         best_date = best.date[0].strftime("%Y-%m-%d")
@@ -210,6 +228,8 @@ def search_cheapest_dates(
             passengers=passengers,
             currency=currency,
             trip_type=trip_type,
+            departure_window=departure_window,
+            max_layover=max_layover,
         )
 
         return DatePriceResult(
@@ -235,6 +255,8 @@ def _get_best_flight_on_date(
     passengers: int,
     currency: str,
     trip_type: str,
+    departure_window: str | None = None,
+    max_layover: int | None = None,
 ) -> BestFlight | None:
     try:
         flights = search_flights_on_date(
@@ -247,6 +269,8 @@ def _get_best_flight_on_date(
             currency=currency,
             trip_type=trip_type,
             top_n=1,
+            departure_window=departure_window,
+            max_layover=max_layover,
         )
         if not flights:
             return None
@@ -277,18 +301,46 @@ def search_flights_on_date(
     currency: str = "INR",
     trip_type: str = "ONE_WAY",
     top_n: int = 5,
+    departure_window: str | None = None,
+    arrival_window: str | None = None,
+    max_layover: int | None = None,
 ) -> list[FlightSummary]:
+    """
+    Search for specific flights on a given date.
+
+    Args:
+        departure_window: Departure time filter 'HH-HH', e.g. '6-20'.
+        arrival_window:   Arrival time filter 'HH-HH', e.g. '8-22'.
+        max_layover:      Maximum layover in minutes (fli LayoverRestrictions).
+    """
     try:
         origin_airport = resolve_airport(origin)
         dest_airport = resolve_airport(destination)
         cabin = parse_cabin_class(cabin_class)
         stops = parse_max_stops(max_stops)
 
+        # ── Time restrictions ─────────────────────────────────────────────────
+        time_restrictions = None
+        if departure_window or arrival_window:
+            try:
+                time_restrictions = build_time_restrictions(
+                    departure_window=departure_window,
+                    arrival_window=arrival_window,
+                )
+            except Exception as exc:
+                logger.warning("Invalid time window, ignoring: %s", exc)
+
+        # ── Layover restrictions ──────────────────────────────────────────────
+        layover_restrictions = None
+        if max_layover is not None:
+            layover_restrictions = LayoverRestrictions(max_duration=max_layover)
+
         segments, resolved_trip_type = build_flight_segments(
             origin=origin_airport,
             destination=dest_airport,
             departure_date=departure_date,
             return_date=None,
+            time_restrictions=time_restrictions,
         )
 
         filters = FlightSearchFilters(
@@ -297,6 +349,7 @@ def search_flights_on_date(
             flight_segments=segments,
             stops=stops,
             seat_type=cabin,
+            layover_restrictions=layover_restrictions,
         )
 
         results = SearchFlights().search(filters, top_n=top_n)
@@ -305,7 +358,6 @@ def search_flights_on_date(
             logger.info("fli returned 0 flights for %s->%s on %s", origin, destination, departure_date)
             return []
 
-        # ── DEBUG: log every flight fli returns ──────────────────────────────
         logger.info(
             "fli returned %d flight(s) for %s->%s on %s (before price filter):",
             len(results), origin, destination, departure_date,
@@ -321,8 +373,6 @@ def search_flights_on_date(
                 i + 1, flight.price, flight.stops, flight.duration, legs_str,
             )
 
-        # Filter out flights with price=0 (fli could not parse the price,
-        # e.g. some Air India Express fares). These are NOT free flights.
         valid_results = [f for f in results if f.price > 0]
         if not valid_results:
             logger.warning("All %d flights had price=0 for %s->%s on %s – skipping",
@@ -330,7 +380,6 @@ def search_flights_on_date(
             return []
 
         logger.info("%d flight(s) remaining after filtering price=0", len(valid_results))
-        # ─────────────────────────────────────────────────────────────────────
 
         summaries = []
         for flight in valid_results:

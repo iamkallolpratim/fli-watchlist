@@ -25,9 +25,11 @@ logger = logging.getLogger(__name__)
 
 def scan_single_entry(db: Session, entry: Watchlist) -> dict:
     logger.info(
-        "Scanning watchlist #%d: %s->%s [%s - %s] threshold=$%.0f",
+        "Scanning watchlist #%d: %s->%s [%s - %s] threshold=$%.0f%s%s",
         entry.id, entry.origin, entry.destination,
         entry.date_range_start, entry.date_range_end, entry.max_price,
+        f" window={entry.departure_window}" if entry.departure_window else "",
+        f" max_layover={entry.max_layover}min" if entry.max_layover else "",
     )
 
     result = search_cheapest_dates(
@@ -40,6 +42,8 @@ def scan_single_entry(db: Session, entry: Watchlist) -> dict:
         passengers=entry.passengers,
         currency=getattr(entry, "currency", "INR"),
         trip_type=getattr(entry, "trip_type", "ONE_WAY"),
+        departure_window=getattr(entry, "departure_window", None),
+        max_layover=getattr(entry, "max_layover", None),
     )
 
     if result is None:
@@ -67,7 +71,6 @@ def scan_single_entry(db: Session, entry: Watchlist) -> dict:
     db.commit()
 
     # ── ZeroLook pillar 03: calibrate prediction vs actual ────────────────────
-    # Run silently — errors here must never interrupt the main scan flow
     try:
         from app.services.fare_model import calibrate
         calibrate(
@@ -83,7 +86,6 @@ def scan_single_entry(db: Session, entry: Watchlist) -> dict:
         )
     except Exception as exc:
         logger.debug("Calibration skipped for watchlist #%d: %s", entry.id, exc)
-    # ─────────────────────────────────────────────────────────────────────────
 
     alert_sent = maybe_send_alert(db, entry, result.price, result.date)
 
@@ -142,8 +144,6 @@ def scan_all_active(db: Session | None = None) -> list[dict]:
         logger.info("Full scan complete: %d entries processed", len(results))
 
         # ── ZeroLook pillar 03: retrain after every full scan ─────────────────
-        # New real prices just landed → update the model immediately.
-        # Done after all scans complete so we train on the freshest batch.
         if results:
             try:
                 from app.services.fare_model import train_model
@@ -156,7 +156,6 @@ def scan_all_active(db: Session | None = None) -> list[dict]:
                 )
             except Exception as exc:
                 logger.warning("Post-scan model retraining failed (non-fatal): %s", exc)
-        # ─────────────────────────────────────────────────────────────────────
 
         return results
 
