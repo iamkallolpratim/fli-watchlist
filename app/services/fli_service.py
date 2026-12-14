@@ -22,6 +22,14 @@ from fli.search import SearchDates, SearchFlights
 logger = logging.getLogger(__name__)
 
 
+class FlightSearchError(Exception):
+    """fli/Google search failed (rate limit, network, bad response).
+
+    Distinct from "no flights found", which the search functions report by
+    returning None / an empty list.
+    """
+
+
 # ── Currency helpers ──────────────────────────────────────────────────────────
 
 CURRENCY_TO_GL = {
@@ -174,16 +182,16 @@ def search_cheapest_dates(
             layover_restrictions=layover_restrictions,
         )
 
-        date_results = SearchDates().search(filters)
+        date_results = SearchDates().search(filters, currency=currency)
 
         if not date_results:
             logger.info("No results for %s->%s (%s - %s)", origin, destination, date_range_start, date_range_end)
             return None
 
-        # Filter out price=0 entries (unparseable fares, not actually free)
-        valid_dates = [r for r in date_results if r.price > 0]
+        # Drop entries with no usable price (None = Google gave no fare, 0 = unparseable)
+        valid_dates = [r for r in date_results if r.price and r.price > 0]
         if not valid_dates:
-            logger.warning("All date results had price=0 for %s->%s – returning None", origin, destination)
+            logger.warning("No date results with a price for %s->%s – returning None", origin, destination)
             return None
 
         sorted_dates = sorted(valid_dates, key=lambda r: r.price)
@@ -243,7 +251,7 @@ def search_cheapest_dates(
 
     except Exception as exc:
         logger.error("fli date search failed for %s->%s: %s", origin, destination, exc, exc_info=True)
-        return None
+        raise FlightSearchError(f"{type(exc).__name__}: {exc}") from exc
 
 
 def _get_best_flight_on_date(
@@ -352,7 +360,7 @@ def search_flights_on_date(
             layover_restrictions=layover_restrictions,
         )
 
-        results = SearchFlights().search(filters, top_n=top_n)
+        results = SearchFlights().search(filters, top_n=top_n, currency=currency)
 
         if not results:
             logger.info("fli returned 0 flights for %s->%s on %s", origin, destination, departure_date)
@@ -369,17 +377,18 @@ def search_flights_on_date(
                 for leg in flight.legs
             )
             logger.info(
-                "  [%d] price=%.0f  stops=%d  duration=%dmin  legs: %s",
+                "  [%d] price=%s  stops=%d  duration=%dmin  legs: %s",
                 i + 1, flight.price, flight.stops, flight.duration, legs_str,
             )
 
-        valid_results = [f for f in results if f.price > 0]
+        # Drop flights with no usable price (None = Google gave no fare, 0 = unparseable)
+        valid_results = [f for f in results if f.price and f.price > 0]
         if not valid_results:
-            logger.warning("All %d flights had price=0 for %s->%s on %s – skipping",
+            logger.warning("None of the %d flights had a price for %s->%s on %s – skipping",
                            len(results), origin, destination, departure_date)
             return []
 
-        logger.info("%d flight(s) remaining after filtering price=0", len(valid_results))
+        logger.info("%d flight(s) remaining after dropping unpriced ones", len(valid_results))
 
         summaries = []
         for flight in valid_results:
@@ -412,4 +421,49 @@ def search_flights_on_date(
 
     except Exception as exc:
         logger.error("fli flight search failed for %s->%s on %s: %s", origin, destination, departure_date, exc, exc_info=True)
-        return []
+        raise FlightSearchError(f"{type(exc).__name__}: {exc}") from exc
+
+# ── Price calendar (cheapest fare per day) ────────────────────────────────────
+
+
+def search_date_prices(
+    origin: str,
+    destination: str,
+    start_date: str,
+    end_date: str,
+    cabin_class: str = "ECONOMY",
+    max_stops: str = "ANY",
+    passengers: int = 1,
+    currency: str = "INR",
+) -> list[dict]:
+    """Cheapest one-way fare for each day in [start_date, end_date], sorted by date.
+
+    One SearchDates call, no per-flight lookup, so it is much faster than
+    search_cheapest_dates(). Days without a usable price are left out.
+    """
+    try:
+        segments, resolved_trip_type = build_date_search_segments(
+            origin=resolve_airport(origin),
+            destination=resolve_airport(destination),
+            start_date=start_date,
+            is_round_trip=False,
+        )
+        filters = DateSearchFilters(
+            passenger_info=PassengerInfo(adults=passengers),
+            flight_segments=segments,
+            from_date=start_date,
+            to_date=end_date,
+            trip_type=resolved_trip_type,
+            seat_type=parse_cabin_class(cabin_class),
+            stops=parse_max_stops(max_stops),
+        )
+        results = SearchDates().search(filters, currency=currency) or []
+        days = [
+            {"date": r.date[0].strftime("%Y-%m-%d"), "price": r.price, "currency": currency}
+            for r in results
+            if r.price and r.price > 0
+        ]
+        return sorted(days, key=lambda d: d["date"])
+    except Exception as exc:
+        logger.error("fli date-price search failed for %s->%s: %s", origin, destination, exc, exc_info=True)
+        raise FlightSearchError(f"{type(exc).__name__}: {exc}") from exc

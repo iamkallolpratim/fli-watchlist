@@ -1,0 +1,33 @@
+# App Engine (standard) config for the Fli watchlist backend.
+#
+# Copy to app.yaml (gitignored – it holds secrets), fill in the values, then:
+#   gcloud app deploy app.yaml cron.yaml
+#
+# Secrets live in env_variables here because App Engine reads no .env file
+# (.gcloudignore keeps the local .env out of the upload). For stricter handling
+# move them to Secret Manager later.
+
+runtime: python312
+entrypoint: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+
+# F2 = 512 MB; fli scrapes are memory-hungry for F1's 384 MB.
+instance_class: F2
+
+automatic_scaling:
+  min_instances: 0   # scale to zero when idle; cron.yaml wakes an instance
+  max_instances: 3
+
+env_variables:
+  APP_ENV: "production"
+  LOG_LEVEL: "INFO"
+  # cron.yaml calls /internal/cron/scan; the in-process APScheduler must stay off
+  ENABLE_SCHEDULER: "false"
+
+  MONGODB_URL: "mongodb+srv://USER:PASSWORD@CLUSTER.mongodb.net/?retryWrites=true&w=majority"
+  MONGODB_DB: "fli_watchlist"
+
+  # >= 32 chars: python -c "import secrets; print(secrets.token_urlsafe(48))"
+  JWT_SECRET: "REPLACE_ME"
+
+  RESEND_API_KEY: "REPLACE_ME"
+  ALERT_FROM_EMAIL: "Fli <alerts@yourdomain.com>"

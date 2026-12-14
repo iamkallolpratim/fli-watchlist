@@ -1,0 +1,15 @@
+# App Engine cron: replaces the in-process APScheduler on App Engine.
+# Deploy with: gcloud app deploy cron.yaml  (or together with app.yaml)
+#
+# App Engine sends GET /internal/cron/scan with the header X-Appengine-Cron: true.
+# Requests time out after 10 minutes under automatic scaling; if a full scan
+# grows past that, switch app.yaml to basic_scaling (24 h limit).
+cron:
+- description: "Daily watchlist price scan"
+  url: /internal/cron/scan
+  schedule: every day 08:00
+  timezone: Asia/Kolkata
+  target: default
+  retry_parameters:
+    job_retry_limit: 2
+    min_backoff_seconds: 300

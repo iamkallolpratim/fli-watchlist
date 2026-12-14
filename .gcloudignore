@@ -1,0 +1,15 @@
+# Files gcloud app deploy must NOT upload.
+.gcloudignore
+.git/
+.gitignore
+.venv/
+.env
+.pytest_cache/
+__pycache__/
+*.pyc
+tests/
+scripts/
+test_api.sh
+requirements-dev.txt
+app.yaml.example
+README.md

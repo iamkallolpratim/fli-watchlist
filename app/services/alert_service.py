@@ -1,17 +1,25 @@
 """
 alert_service.py – sends price-drop email alerts.
 
-In development (no RESEND_API_KEY set) it just logs the alert to console
-so you can test the full pipeline without a real email provider.
+Alerts go to the entry owner's account email (looked up from `users`, with
+the entry's stored `notify_email` – set to the account email on create – as
+the fallback for legacy entries).
+
+In development (Resend not configured, see app/services/email.py) it just logs
+the alert to console so you can test the full pipeline without a real email
+provider.
 """
 
 import logging
 from datetime import datetime, timedelta
 
-from sqlalchemy.orm import Session
+from types import SimpleNamespace
 
-from app.core.config import settings
-from app.db.models import AlertSent, PriceHistory, Watchlist
+from fli.core import format_price
+from pymongo.database import Database
+
+from app.db.mongo import ALERTS_SENT, USERS, insert_with_id
+from app.services.email import EmailSendError, send_email
 
 logger = logging.getLogger(__name__)
 
@@ -19,27 +27,39 @@ logger = logging.getLogger(__name__)
 MIN_HOURS_BETWEEN_ALERTS = 24
 
 
-def _already_alerted_recently(db: Session, watchlist_id: int) -> bool:
+def _recipient(db: Database, entry: SimpleNamespace) -> str:
+    """The owner's account email; legacy entries without an owner use notify_email."""
+    user_id = getattr(entry, "user_id", None)
+    if user_id:
+        user = db[USERS].find_one({"_id": user_id}, {"email": 1})
+        if user:
+            return user["email"]
+    return entry.notify_email
+
+
+def _money(amount: float, entry: SimpleNamespace) -> str:
+    """Format a price in the entry's currency, e.g. ₹6,061.00 or $66.50."""
+    return format_price(amount, getattr(entry, "currency", "INR"))
+
+
+def _already_alerted_recently(db: Database, watchlist_id: int) -> bool:
     """Return True if an alert was sent in the last MIN_HOURS_BETWEEN_ALERTS hours."""
     cutoff = datetime.utcnow() - timedelta(hours=MIN_HOURS_BETWEEN_ALERTS)
-    recent = (
-        db.query(AlertSent)
-        .filter(
-            AlertSent.watchlist_id == watchlist_id,
-            AlertSent.sent_at >= cutoff,
-        )
-        .first()
-    )
+    recent = db[ALERTS_SENT].find_one({"watchlist_id": watchlist_id, "sent_at": {"$gte": cutoff}})
     return recent is not None
 
 
-def _record_alert(db: Session, watchlist_id: int, price: float, best_date: str | None) -> None:
+def _record_alert(db: Database, watchlist_id: int, price: float, best_date: str | None) -> None:
     """Persist a deduplication record."""
-    db.add(AlertSent(watchlist_id=watchlist_id, triggered_price=price, best_date=best_date))
-    db.commit()
+    insert_with_id(db, ALERTS_SENT, {
+        "watchlist_id": watchlist_id,
+        "sent_at": datetime.utcnow(),
+        "triggered_price": price,
+        "best_date": best_date,
+    })
 
 
-def _build_email_html(entry: Watchlist, price: float, best_date: str | None) -> str:
+def _build_email_html(entry: SimpleNamespace, price: float, best_date: str | None) -> str:
     deep_link = (
         f"https://www.google.com/travel/flights?"
         f"q=Flights+from+{entry.origin}+to+{entry.destination}"
@@ -55,9 +75,9 @@ def _build_email_html(entry: Watchlist, price: float, best_date: str | None) -> 
     <tr><td style="padding:8px;border:1px solid #ddd"><b>Best date</b></td>
         <td style="padding:8px;border:1px solid #ddd">{best_date or "—"}</td></tr>
     <tr><td style="padding:8px;border:1px solid #ddd"><b>Price found</b></td>
-        <td style="padding:8px;border:1px solid #ddd;color:#16a34a"><b>${price:.2f}</b></td></tr>
+        <td style="padding:8px;border:1px solid #ddd;color:#16a34a"><b>{_money(price, entry)}</b></td></tr>
     <tr><td style="padding:8px;border:1px solid #ddd"><b>Your threshold</b></td>
-        <td style="padding:8px;border:1px solid #ddd">${entry.max_price:.2f}</td></tr>
+        <td style="padding:8px;border:1px solid #ddd">{_money(entry.max_price, entry)}</td></tr>
     <tr><td style="padding:8px;border:1px solid #ddd"><b>Cabin</b></td>
         <td style="padding:8px;border:1px solid #ddd">{entry.cabin_class}</td></tr>
   </table>
@@ -76,8 +96,8 @@ def _build_email_html(entry: Watchlist, price: float, best_date: str | None) -> 
 
 
 def maybe_send_alert(
-    db: Session,
-    entry: Watchlist,
+    db: Database,
+    entry: SimpleNamespace,
     price: float,
     best_date: str | None,
 ) -> bool:
@@ -95,38 +115,26 @@ def maybe_send_alert(
         logger.info("Skipping alert for watchlist %d – sent too recently", entry.id)
         return False
 
-    subject = f"✈️ Deal Alert: {entry.origin}→{entry.destination} now ${price:.0f}"
+    to = _recipient(db, entry)
+    subject = f"✈️ Deal Alert: {entry.origin}→{entry.destination} now {_money(price, entry)}"
     html_body = _build_email_html(entry, price, best_date)
 
-    if not settings.resend_api_key or settings.resend_api_key == "re_your_key_here":
+    try:
+        sent = send_email(to, subject, html_body)
+    except EmailSendError as exc:
+        logger.error("Failed to send alert email for watchlist %d: %s", entry.id, exc)
+        return False
+
+    if sent:
+        logger.info("Alert sent to %s for watchlist %d (price %s)", to, entry.id, _money(price, entry))
+    else:
         # ── Dev fallback: just log ────────────────────────────────────────────
         logger.info(
-            "📧 [DEV] Would send alert to %s | Subject: %s | Price: $%.2f | Date: %s",
-            entry.notify_email,
+            "📧 [DEV] Would send alert to %s | Subject: %s | Price: %s | Date: %s",
+            to,
             subject,
-            price,
+            _money(price, entry),
             best_date,
         )
-        _record_alert(db, entry.id, price, best_date)
-        return True
-
-    # ── Production: send via Resend ───────────────────────────────────────────
-    try:
-        import resend
-
-        resend.api_key = settings.resend_api_key
-        resend.Emails.send(
-            {
-                "from": settings.alert_from_email,
-                "to": [entry.notify_email],
-                "subject": subject,
-                "html": html_body,
-            }
-        )
-        logger.info("Alert sent to %s for watchlist %d (price $%.2f)", entry.notify_email, entry.id, price)
-        _record_alert(db, entry.id, price, best_date)
-        return True
-
-    except Exception as exc:
-        logger.error("Failed to send alert email: %s", exc, exc_info=True)
-        return False
+    _record_alert(db, entry.id, price, best_date)
+    return True

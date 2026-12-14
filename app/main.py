@@ -2,8 +2,10 @@
 main.py – FastAPI application entry point.
 
 Startup order:
-  1. Create DB tables (idempotent)
-  2. Start APScheduler (background cron)
+  0. Refuse to start without a JWT_SECRET of 32+ characters
+  1. Connect to MongoDB and create indexes (idempotent)
+  2. Start APScheduler (background cron), unless ENABLE_SCHEDULER=false
+     (App Engine: cron.yaml calls /internal/cron/scan instead)
 
 Shutdown order:
   1. Stop scheduler
@@ -15,12 +17,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.routes import results, watchlist, group_trip
-from app.api.routes.flights import router as flights_router
-from app.api.routes.predictions import router as predictions_router
+from app.api.routes import auth, instant, internal, me, results, watchlist
 from app.core.config import settings
-from app.db.models import create_tables
+from app.db.mongo import client, create_indexes
 from app.scheduler.jobs import start_scheduler, stop_scheduler
+from app.services.email import resend_configured, sender_is_placeholder
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -32,30 +33,20 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # ── startup ──
+    settings.check_auth_config()
     logger.info("Starting Watchlist backend (env=%s)", settings.app_env)
-    create_tables()
-    logger.info("Database tables ready")
-    start_scheduler()
-
-    # ── Try to load the persisted model at startup ────────────────────────────
-    try:
-        from app.services.fare_model import _load_model_and_scaler, _meta
-        model, _ = _load_model_and_scaler()
-        meta = _meta()
-        if model is not None:
-            logger.info(
-                "Fare model loaded: type=%s samples=%d MAE=%s",
-                meta.get("model_type", "?"),
-                meta.get("n_samples", 0),
-                meta.get("mae", "n/a"),
-            )
-        else:
-            logger.info(
-                "No trained fare model found yet — will train after first scan. "
-                "Using heuristic predictions until then."
-            )
-    except Exception as exc:
-        logger.warning("Could not check fare model at startup: %s", exc)
+    if not resend_configured():
+        logger.warning(
+            "Resend not configured%s – emails are logged, not sent (OTP codes appear in this log)",
+            " (ALERT_FROM_EMAIL is a placeholder sender)" if sender_is_placeholder() else "",
+        )
+    client.admin.command("ping")
+    create_indexes()
+    logger.info("MongoDB connected (db=%s), indexes ready", settings.mongodb_db)
+    if settings.enable_scheduler:
+        start_scheduler()
+    else:
+        logger.info("In-process scheduler off (ENABLE_SCHEDULER=false); scans run via /internal/cron/scan")
 
     yield
 
@@ -65,8 +56,8 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Flight Watchlist & Group Trip API",
-    description="Monitor routes, get price alerts, plan group trips, and predict fares.",
+    title="Flight Watchlist API",
+    description="Monitor routes and get price alerts.",
     version="1.1.0",
     lifespan=lifespan,
 )
@@ -74,16 +65,17 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],          # tighten this for production
-    allow_credentials=True,
+    allow_credentials=False,      # bearer tokens, no cookies; "*" + credentials is invalid CORS
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+app.include_router(auth.router)
+app.include_router(me.router)
 app.include_router(watchlist.router)
 app.include_router(results.router)
-app.include_router(group_trip.router)
-app.include_router(flights_router)
-app.include_router(predictions_router)
+app.include_router(instant.router)
+app.include_router(internal.router)
 
 
 @app.get("/health")
